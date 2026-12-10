@@ -1,4 +1,4 @@
-# nextjs-recon
+# next-recon
 
 A fast, focused recon tool for Next.js applications. Point it at a target URL and it pulls every client-side JS chunk the browser would load — including lazy-loaded webpack chunks that aren't referenced in the HTML — then mines them for API endpoints, sibling subdomains, internal URLs, and hardcoded secrets.
 
