@@ -19,6 +19,8 @@ Written in Go, single static binary, zero runtime dependencies.
   - Hardcoded secrets (AWS keys, Google API keys, GitHub PATs, Stripe keys, JWTs, Slack tokens, PEM private keys, generic `api_key=…` literals)
 - **Fetches sourcemaps** when exposed (`<chunk>.js.map`) and scans the original un-minified source for cleaner, more accurate results.
 - **Crawls extra routes** so the tool sees the chunks shipped by `/admin`, `/login`, etc., not just the homepage. Auto-discovers static routes from `_buildManifest.js`.
+  - **Discovers App Router route hints** such as `router.replace("/dashboard")` and fetches those route entry pages automatically.
+  - **Resolves composed API calls** such as ``fetch(`${API_BASE}/project-stats`)`` when the API base is present in another client bundle.
 - **Annotates findings** with the JS file each one came from (`-s`).
 - **Streams output live** with color-coded tags as findings are discovered (`-live`).
 
@@ -55,6 +57,9 @@ go install github.com/mathavamoorthi/next-recon@latest
 # Crawl multiple entry pages (different routes ship different chunks)
 ./nextjs-recon -u https://target.com -routes "/admin,/login,/dashboard" -live
 
+# App Router route hints are enabled by default; disable them if needed
+./nextjs-recon -u https://target.com -auto-routes=false
+
 # JSON output for piping into other tools
 ./nextjs-recon -u https://target.com -json | jq '.apiEndpoints[]'
 ```
@@ -69,6 +74,7 @@ go install github.com/mathavamoorthi/next-recon@latest
 | `-k` | bool | `true` | Skip TLS verification |
 | `-depth` | int | `2` | How many levels of chunk-reference recursion to follow |
 | `-routes` | string | `""` | Extra entry-page paths, comma-separated |
+| `-auto-routes` | bool | `true` | Discover internal App Router route hints from HTML and initial JS |
 | `-maps` | bool | `true` | Try fetching `<chunk>.js.map` for each JS file |
 | `-all-hosts` | bool | `false` | Keep third-party URLs that aren't sibling/API hosts |
 | `-live` / `-L` | bool | `false` | Stream findings as they're discovered |
@@ -160,9 +166,9 @@ Colors auto-disable when output is piped. `NO_COLOR=1` forces them off even on a
 2. **Worker pool fetches** every seed JS file concurrently (25 workers by default), reusing TLS connections aggressively.
 3. **Webpack runtime reconstruction**: parses the `__webpack_require__.u` chunk-id maps embedded in webpack runtime bundles and reconstructs the URLs of lazy-loaded chunks that the browser would only fetch after navigation. This catches chunks no other static analyzer would find.
 4. **Depth-2 recursion**: each fetched chunk is re-scanned for further chunk references and the loop continues until no new chunks appear or `-depth` is hit.
-5. **Multi-route crawl**: extra entry pages (`-routes`) and routes auto-discovered from `_buildManifest.js` are also fetched as HTML and added to the seed pool.
+5. **Multi-route crawl**: extra entry pages (`-routes`), routes auto-discovered from `_buildManifest.js`, and App Router navigation hints from HTML/initial JS are fetched as HTML and added to the seed pool. Use `-auto-routes=false` to disable the navigation-hint pass.
 6. **Sourcemap recovery**: for every JS file, the tool tries `<url>.js.map`. When present, original source files (with real identifier names) are added to the analyzer pool.
-7. **Regex analysis runs in parallel** across every JS body (16 goroutines) extracting API paths, GraphQL endpoints, external URLs, internal routes, and secrets. Per-file local dedupe + global dedupe by `(kind, endpoint)`.
+7. **Regex analysis runs in parallel** across every JS body (16 goroutines) extracting API paths, GraphQL endpoints, external URLs, internal routes, and secrets. It also resolves API-base template literals such as ```${API_BASE}/project-stats``` against API base URLs found in the bundle set. Per-file local dedupe + global dedupe by `(kind, endpoint)`.
 8. **Filter** known-noise hosts (analytics, fonts, social CDNs) and report.
 
 A typical Next.js site finishes in 1–3 seconds even with hundreds of chunks.

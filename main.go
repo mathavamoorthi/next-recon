@@ -82,6 +82,7 @@ type config struct {
 	live       bool
 	fetchMaps  bool
 	routes     string
+	autoRoutes bool
 }
 
 // streamer prints phase markers, fetch events, and findings as they happen.
@@ -149,18 +150,27 @@ func (s *streamer) finding(f Finding) bool {
 }
 
 var (
-	reNextData     = regexp.MustCompile(`(?s)<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>`)
-	reScriptSrc    = regexp.MustCompile(`(?i)<script[^>]+src=["']([^"']+)["']`)
-	rePreloadHref  = regexp.MustCompile(`(?i)<link[^>]+rel=["']preload["'][^>]+href=["']([^"']+)["'][^>]*as=["']script["']`)
-	rePreloadHref2 = regexp.MustCompile(`(?i)<link[^>]+as=["']script["'][^>]+href=["']([^"']+)["']`)
-	reChunkRef     = regexp.MustCompile(`["'` + "`" + `](/?(?:_next/)?static/chunks/[^"'` + "`" + `\s,)(]+\.js)["'` + "`" + `]`)
-	reSpecialChunk = regexp.MustCompile(`\d+===\w+\?["']?(static/chunks/[^"')\s]+\.js)["']?`)
-	reMapEntry     = regexp.MustCompile(`(\d+):"([A-Za-z0-9_\-]+)"`)
+	reNextData      = regexp.MustCompile(`(?s)<script[^>]+id="__NEXT_DATA__"[^>]*>(.*?)</script>`)
+	reScriptSrc     = regexp.MustCompile(`(?i)<script[^>]+src=["']([^"']+)["']`)
+	rePreloadHref   = regexp.MustCompile(`(?i)<link[^>]+rel=["']preload["'][^>]+href=["']([^"']+)["'][^>]*as=["']script["']`)
+	rePreloadHref2  = regexp.MustCompile(`(?i)<link[^>]+as=["']script["'][^>]+href=["']([^"']+)["']`)
+	reChunkRef      = regexp.MustCompile(`["'` + "`" + `](/?(?:_next/)?static/chunks/[^"'` + "`" + `\s,)(]+\.js)["'` + "`" + `]`)
+	reSpecialChunk  = regexp.MustCompile(`\d+===\w+\?["']?(static/chunks/[^"')\s]+\.js)["']?`)
+	reMapEntry      = regexp.MustCompile(`(\d+):"([A-Za-z0-9_\-]+)"`)
 	reManifestRoute = regexp.MustCompile(`"(/[A-Za-z0-9_\-/\[\]\.]*)"\s*:\s*\[`)
 
 	reAPIPath  = regexp.MustCompile("[\"'`](/(?:api|v\\d+|graphql|rest|rpc|gql)(?:/[A-Za-z0-9_\\-./${}\\[\\]:?=&]*)?)[\"'`]")
 	rePathLike = regexp.MustCompile("[\"'`](/[A-Za-z0-9_\\-]{2,}(?:/[A-Za-z0-9_\\-./${}\\[\\]:?=&]+){1,})[\"'`]")
 	reFullURL  = regexp.MustCompile(`(?i)https?://[a-z0-9\-._~:/?#\[\]@!$&()*+;=%]+`)
+
+	// App Router applications often navigate without putting the route in the
+	// initial HTML. Capture common navigation forms from HTML/JS so route-only
+	// chunks can be fetched without a browser.
+	reRouteHint = regexp.MustCompile(`(?i)(?:href\s*[:=]|(?:router\.)?(?:push|replace|prefetch|navigate|redirect)\s*\(|(?:window\.)?location(?:\.(?:assign|replace))?\s*\(|\.replace\s*\()\s*[\x22\x27](/[^\x22\x27#\s]+)[\x22\x27]`)
+	// API calls are frequently written as `${API_BASE}/path`. The existing
+	// literal-path regex cannot see the suffix because it is preceded by an
+	// interpolation rather than a quote.
+	reTemplateAPIPath = regexp.MustCompile(`\x60\$\{([^}]+)\}(/[^\x60]+)\x60`)
 
 	// Secret patterns. Names are intentionally short so they fit in the tag column.
 	secretPatterns = []struct {
@@ -214,6 +224,7 @@ func main() {
 	flag.BoolVar(&cfg.live, "L", false, "stream progress and findings as they're discovered")
 	flag.BoolVar(&cfg.fetchMaps, "maps", true, "try fetching <chunk>.js.map for each JS file and scan original source")
 	flag.StringVar(&cfg.routes, "routes", "", "extra route paths to crawl, comma-separated (e.g. /admin,/login,/dashboard)")
+	flag.BoolVar(&cfg.autoRoutes, "auto-routes", true, "discover internal App Router route hints from HTML and initial JS")
 	flag.Parse()
 
 	if cfg.target == "" && flag.NArg() > 0 {
@@ -281,6 +292,12 @@ func run(cfg config) error {
 	// merged into the pool.
 	extraRoutes := parseRoutesFlag(cfg.routes)
 	jsBodies := fetchAll(client, keysOfSet(seedSet), cfg.workers, logf, stream)
+	if cfg.autoRoutes {
+		extraRoutes = append(extraRoutes, discoverRouteHints(html)...)
+		for _, body := range jsBodies {
+			extraRoutes = append(extraRoutes, discoverRouteHints(body)...)
+		}
+	}
 
 	if buildID != "" {
 		manifestURL := strings.TrimRight(cfg.target, "/") + "/_next/static/" + buildID + "/_buildManifest.js"
@@ -769,6 +786,64 @@ func discoverManifestRoutes(body string) []string {
 	return out
 }
 
+// discoverRouteHints extracts same-origin application routes from navigation
+// hints in HTML and client bundles. It deliberately excludes API and asset
+// paths; those are analyzed as endpoints rather than crawled as pages.
+func discoverRouteHints(source string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range reRouteHint.FindAllStringSubmatch(source, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		path := normalizeRouteHint(m[1])
+		if path == "" || seen[path] {
+			continue
+		}
+		seen[path] = true
+		out = append(out, path)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func normalizeRouteHint(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.HasPrefix(raw, "//") {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.IsAbs() || u.Host != "" {
+		return ""
+	}
+	path := u.Path
+	if path == "" {
+		return ""
+	}
+	if path != "/" {
+		path = strings.TrimRight(path, "/")
+	}
+	if path == "" || path == "/" || len(path) > 200 {
+		return ""
+	}
+	lp := strings.ToLower(path)
+	if strings.HasPrefix(lp, "/_next/") || strings.HasPrefix(lp, "/static/") ||
+		strings.HasPrefix(lp, "/api/") || lp == "/api" ||
+		strings.HasPrefix(lp, "/graphql") || strings.HasPrefix(lp, "/rest/") ||
+		lp == "/token" || lp == "/devicecode" {
+		return ""
+	}
+	if strings.Contains(path, "[") || strings.Contains(path, "]") || strings.Contains(path, "{") || strings.Contains(path, "}") {
+		return ""
+	}
+	for _, ext := range skipExt {
+		if strings.HasSuffix(lp, ext) {
+			return ""
+		}
+	}
+	return path
+}
+
 func uniqStrings(in []string) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -805,6 +880,7 @@ func analyzeAll(jsBodies map[string]string, base *url.URL, extraHosts bool, s *s
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 16)
+	apiBases := discoverAPIBases(jsBodies)
 
 	for src, body := range jsBodies {
 		wg.Add(1)
@@ -812,7 +888,7 @@ func analyzeAll(jsBodies map[string]string, base *url.URL, extraHosts bool, s *s
 		go func(src, body string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			found := analyze(src, body, base, extraHosts, s)
+			found := analyze(src, body, base, extraHosts, apiBases, s)
 			if len(found) > 0 {
 				mu.Lock()
 				out = append(out, found...)
@@ -824,7 +900,7 @@ func analyzeAll(jsBodies map[string]string, base *url.URL, extraHosts bool, s *s
 	return out
 }
 
-func analyze(src, body string, base *url.URL, extraHosts bool, s *streamer) []Finding {
+func analyze(src, body string, base *url.URL, extraHosts bool, apiBases []string, s *streamer) []Finding {
 	var findings []Finding
 	dedupe := map[string]bool{}
 	push := func(endpoint, kind string) {
@@ -848,6 +924,23 @@ func analyze(src, body string, base *url.URL, extraHosts bool, s *streamer) []Fi
 			kind = "graphql"
 		}
 		push(p, kind)
+	}
+
+	for _, m := range reTemplateAPIPath.FindAllStringSubmatch(body, -1) {
+		if len(m) < 3 || !looksLikeAPIBaseExpression(m[1]) {
+			continue
+		}
+		p := cleanPath(m[2])
+		if p == "" || shouldSkipPath(p) {
+			continue
+		}
+		if len(apiBases) == 0 {
+			push(p, "api")
+			continue
+		}
+		for _, apiBase := range apiBases {
+			push(joinAPIPath(apiBase, p), "api")
+		}
 	}
 
 	for _, m := range rePathLike.FindAllStringSubmatch(body, -1) {
@@ -875,7 +968,11 @@ func analyze(src, body string, base *url.URL, extraHosts bool, s *streamer) []Fi
 				continue
 			}
 		}
-		push(u, "url")
+		kind := "url"
+		if parsed, err := url.Parse(u); err == nil && isLikelyAPI(parsed) {
+			kind = "api"
+		}
+		push(u, kind)
 	}
 
 	for _, sp := range secretPatterns {
@@ -889,6 +986,42 @@ func analyze(src, body string, base *url.URL, extraHosts bool, s *streamer) []Fi
 	}
 
 	return findings
+}
+
+func discoverAPIBases(jsBodies map[string]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, body := range jsBodies {
+		for _, raw := range reFullURL.FindAllString(body, -1) {
+			u := cleanURL(raw)
+			parsed, err := url.Parse(u)
+			if err != nil || !isLikelyAPI(parsed) || (parsed.Path != "" && parsed.Path != "/") {
+				continue
+			}
+			u = strings.TrimRight(u, "/")
+			if seen[u] {
+				continue
+			}
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func looksLikeAPIBaseExpression(expr string) bool {
+	lower := strings.ToLower(expr)
+	for _, hint := range []string{"api", "base", "url", "origin", "endpoint", "host"} {
+		if strings.Contains(lower, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+func joinAPIPath(base, path string) string {
+	return strings.TrimRight(base, "/") + "/" + strings.TrimLeft(path, "/")
 }
 
 func cleanPath(p string) string {
@@ -1077,7 +1210,9 @@ func printItem(item string, srcs []string, showSource bool) {
 
 // shortSource trims an asset URL to the most useful suffix for display.
 // E.g. https://static.x.com/abc/_next/static/chunks/app/login/page-x.js
-//      → chunks/app/login/page-x.js
+//
+//	→ chunks/app/login/page-x.js
+//
 // For sourcemap-derived synthetic URLs (<chunk>.js.map#<orig-path>) it shows
 // chunks/foo.js.map → orig/path.ts.
 func shortSource(u string) string {
